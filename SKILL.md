@@ -1,182 +1,208 @@
 ---
 name: migrate-claude-env
-description: Export the user's full Claude Code environment (skills, config, npm packages) into a portable package with one-click installer for migration to a new machine. Trigger when user says "migrate / export / backup my Claude Code", "copy to new computer", "换电脑 / 迁移环境 / 打包 / 备份", or similar.
+description: Export the user's Claude Code environment into a portable installer for migration to another machine. Trigger when user says "migrate / export / backup my Claude Code", "copy to new computer", "package my setup for a colleague", "换电脑 / 迁移环境 / 打包 / 备份 / 给同事装一套", or similar.
 ---
 
 # Migrate Claude Code Environment
 
-Guide the user through a two-phase process: **Export** (on the old machine) → **Import** (on the new machine).
+This skill teaches you (Claude Code) how to dynamically discover a user's actual environment and package it into a portable, one-click installer tailored to what exists — not a one-size-fits-all template.
 
-## Phase 1 — Export (Current Machine)
+## Core Principles
 
-### 1.1 Detect what to export
+- **Discover, don't assume.** Every user has a different set of skills, npm packages, and configs. Detect what's actually there first.
+- **Report before acting.** Show the user what you found and let them confirm the scope before you package anything.
+- **Adapt the installer to the content.** A user with 5 skills gets a lightweight script. A user with 200 skills gets a different one. The installer reflects reality.
 
-Run these commands to inventory the environment:
+---
+
+## Phase 1 — Discover & Confirm
+
+### 1.1 Discovery
+
+Run these detection commands and report results to the user:
 
 ```bash
-# Skills
-ls ~/.claude/skills/ 2>/dev/null && echo "--- Skill count ---" && ls ~/.claude/skills/ | wc -l
+# How many skills exist and total size
+echo "=== Skills ===" && ls ~/.claude/skills/ 2>/dev/null && echo "Count: $(ls ~/.claude/skills/ 2>/dev/null | wc -l)" && echo "Size: $(du -sh ~/.claude/skills/ 2>/dev/null | cut -f1)"
 
-# npm global packages
-npm list -g --depth=0 2>/dev/null
+# What npm global packages are Claude-related
+echo "=== Claude-related npm packages ===" && npm list -g --depth=0 2>/dev/null | grep -iE "claude|ccsc|cc-|codex|agent" || echo "(none)"
 
-# Claude Code version
-claude --version 2>/dev/null
+# Which config files exist and their sizes
+echo "=== Config files ===" && ls -lh ~/.claude/settings.json ~/.claude/keybindings.json ~/.claude/credentials.json 2>/dev/null || echo "(none)"
 
-# Config files
-ls -la ~/.claude/settings.json 2>/dev/null
-ls -la ~/.claude/credentials.json 2>/dev/null
-ls -la ~/.claude/keybindings.json 2>/dev/null
+# OS and shell info
+echo "=== System ===" && uname -s 2>/dev/null || echo "Windows" && echo "Node: $(node --version)" && echo "npm: $(npm --version)"
 ```
 
-### 1.2 Package skills
+### 1.2 Report & Scope Selection
+
+Present the user with a summary like:
+
+```
+I found in your environment:
+
+  Skills:      47 skills, 12MB total
+  npm packages: @anthropic-ai/claude-code, @terranc/ccsc, cc-switch-config  
+  Config:      settings.json (2KB), keybindings.json (512B)
+  No credentials.json found (will be skipped)
+
+What would you like to export?
+  1. Everything (skills + packages + config)
+  2. Skills only
+  3. Config only  
+  4. Skills + config (skip npm packages)
+  5. Custom — let me pick
+```
+
+Let the user choose. Do not assume "everything."
+
+Also ask:
+- "What OS is the target machine?" (Windows / macOS / Linux)
+- "Where should I save the export package?" (default: Desktop on current machine)
+
+---
+
+## Phase 2 — Package
+
+Based on the user's scope choice, generate the export files.
+
+### 2.1 Package Skills (if included)
 
 ```bash
-# On any platform - create skills archive
+# Archive the skills directory. Package size depends on actual content.
 cd ~/.claude
-tar -czf ~/Desktop/claude-code-skills-pack.tar.gz skills/
-
-# On Windows without tar: use PowerShell
-# Compress-Archive -Path ~/.claude/skills -DestinationPath ~/Desktop/claude-code-skills-pack.zip
+# Prefer tar.gz for smaller size. On Windows without tar, use zip.
+tar -czf <chosen-output-dir>/claude-code-skills-pack.tar.gz skills/ 2>/dev/null || \
+  zip -r <chosen-output-dir>/claude-code-skills-pack.zip skills/
 ```
 
-### 1.3 Export npm package list
+### 2.2 Export npm Packages with Versions (if included)
+
+Do NOT grep generically. Use the actual list from discovery:
 
 ```bash
-npm list -g --depth=0 2>/dev/null | grep -E "@|cc-|claude" | sed 's/^[^a-zA-Z]*//' > ~/Desktop/claude-npm-packages.txt
+npm list -g --depth=0 2>/dev/null | grep -oE "[@a-z][^ ]*@[0-9][^ ]*" | grep -viE "npm@|corepack@" > <chosen-output-dir>/claude-npm-packages.txt
 ```
 
-### 1.4 Generate the installer script
+This captures exact versions (e.g., `@anthropic-ai/claude-code@2.1.141`), enabling reproducible installs on the target machine.
 
-Create a file called `install-claude-code.ps1` (Windows) or `install-claude-code.sh` (macOS/Linux) in the same output directory.
+### 2.3 Copy Config Files (if included)
 
-#### For Windows (PowerShell):
+```bash
+# Only copy files that actually exist. Skip credentials.json (contains API keys).
+for f in settings.json keybindings.json; do
+  [ -f ~/.claude/$f ] && cp ~/.claude/$f <chosen-output-dir>/
+done
+```
+
+### 2.4 Generate the Installer Script
+
+Generate a platform-specific installer script based on:
+- What was actually included (skills or not, packages or not, config or not)
+- The target OS the user specified
+
+Do NOT hardcode steps 1-5. Only include steps whose corresponding files exist.
+
+**For Windows (PowerShell):**
 
 ```powershell
-# ---- Claude Code Environment Installer ----
 $ErrorActionPreference = "Stop"
-$ArchiveFile = Join-Path $PSScriptRoot "claude-code-skills-pack.tar.gz"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SkillsDir = "$env:USERPROFILE\.claude\skills"
 
 Write-Host "=== Claude Code Environment Installer ===" -ForegroundColor Cyan
+Write-Host "Generated for: <describe what this package contains>" -ForegroundColor Gray
 
-# 1. Check Node.js
-try { node --version } catch {
-    Write-Host "Installing Node.js..." -ForegroundColor Yellow
+# Check Node.js
+try { node --version 2>$null } catch {
+    Write-Host "Node.js not found. Installing via winget..." -ForegroundColor Yellow
     winget install OpenJS.NodeJS.LTS --accept-agreements
     $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")
 }
 
-# 2. Configure npm mirror (for China users)
-npm config set registry https://registry.npmmirror.com
+# Install npm packages (only if packages file exists and is non-empty)
+$PkgFile = Join-Path $ScriptDir "claude-npm-packages.txt"
+if ((Test-Path $PkgFile) -and ((Get-Content $PkgFile | Where-Object { $_.Trim() }).Count -gt 0)) {
+    Write-Host "Installing npm packages..." -ForegroundColor Yellow
+    Get-Content $PkgFile | Where-Object { $_.Trim() } | ForEach-Object { npm install -g $_.Trim() }
+} else {
+    Write-Host "No npm packages to install (package list empty or missing)." -ForegroundColor Gray
+}
 
-# 3. Install npm packages
-Write-Host "Installing npm packages..." -ForegroundColor Yellow
-$packages = Get-Content (Join-Path $PSScriptRoot "claude-npm-packages.txt")
-foreach ($pkg in $packages) {
-    if ($pkg.Trim()) {
-        npm install -g $pkg.Trim()
+# Extract skills (only if archive exists and is non-empty)
+$Archive = Join-Path $ScriptDir "claude-code-skills-pack.tar.gz"
+$ArchiveZip = Join-Path $ScriptDir "claude-code-skills-pack.zip"
+if (Test-Path $Archive) {
+    Write-Host "Installing skills..." -ForegroundColor Yellow
+    if (Test-Path $SkillsDir) {
+        Write-Host "  Existing skills found at $SkillsDir. Merging (existing files preserved unless overwritten)." -ForegroundColor Gray
+    } else {
+        New-Item -ItemType Directory -Force $SkillsDir | Out-Null
+    }
+    tar -xzf $Archive -C $SkillsDir
+    Write-Host "  Skills installed: $((Get-ChildItem -Directory $SkillsDir).Count)" -ForegroundColor Green
+} elseif (Test-Path $ArchiveZip) {
+    Write-Host "Installing skills..." -ForegroundColor Yellow
+    if (-not (Test-Path $SkillsDir)) { New-Item -ItemType Directory -Force $SkillsDir | Out-Null }
+    Expand-Archive -Path $ArchiveZip -DestinationPath $SkillsDir -Force
+    Write-Host "  Skills installed: $((Get-ChildItem -Directory $SkillsDir).Count)" -ForegroundColor Green
+} else {
+    Write-Host "No skills package found — skipping." -ForegroundColor Gray
+}
+
+# Restore config (merge, don't overwrite blindly)
+$ConfigFiles = @("settings.json", "keybindings.json")
+foreach ($f in $ConfigFiles) {
+    $src = Join-Path $ScriptDir $f
+    $dst = Join-Path "$env:USERPROFILE\.claude" $f
+    if (Test-Path $src) {
+        if (Test-Path $dst) {
+            Write-Host "  Config $f already exists on target. Skipping (preserve existing)." -ForegroundColor Yellow
+        } else {
+            Copy-Item $src $dst -Force
+            Write-Host "  Restored config: $f" -ForegroundColor Green
+        }
     }
 }
 
-# 4. Extract skills
-Write-Host "Installing skills..." -ForegroundColor Yellow
-if (Test-Path $SkillsDir) { Remove-Item -Recurse -Force $SkillsDir }
-New-Item -ItemType Directory -Force $SkillsDir | Out-Null
-tar -xzf $ArchiveFile -C $SkillsDir
-
-# 5. Restore config files
-$configFiles = @("settings.json", "keybindings.json")
-foreach ($f in $configFiles) {
-    $src = Join-Path $PSScriptRoot $f
-    if (Test-Path $src) { Copy-Item $src "$env:USERPROFILE\.claude\" -Force }
-}
-
-Write-Host "Done! Restart terminal and run: claude" -ForegroundColor Green
-pause
+Write-Host ""
+Write-Host "Installation complete." -ForegroundColor Green
+Write-Host "Restart your terminal and run: claude" -ForegroundColor Cyan
 ```
 
-#### For macOS/Linux (Bash):
+Adapt the same logic for macOS/Linux in Bash, detecting which files exist and only processing what's present.
 
-```bash
-#!/bin/bash
-set -e
-SKILLS_DIR="$HOME/.claude/skills"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+### 2.5 Final Summary
 
-echo "=== Claude Code Environment Installer ==="
-
-# 1. Check Node.js
-command -v node || { echo "Install Node.js: https://nodejs.org"; exit 1; }
-
-# 2. Install npm packages
-if [ -f "$SCRIPT_DIR/claude-npm-packages.txt" ]; then
-    xargs -a "$SCRIPT_DIR/claude-npm-packages.txt" -I {} npm install -g {}
-fi
-
-# 3. Extract skills
-rm -rf "$SKILLS_DIR"
-mkdir -p "$SKILLS_DIR"
-cd "$SKILLS_DIR"
-if [ -f "$SCRIPT_DIR/claude-code-skills-pack.tar.gz" ]; then
-    tar -xzf "$SCRIPT_DIR/claude-code-skills-pack.tar.gz"
-elif [ -f "$SCRIPT_DIR/claude-code-skills-pack.zip" ]; then
-    unzip -o "$SCRIPT_DIR/claude-code-skills-pack.zip"
-fi
-
-# 4. Restore config
-for f in settings.json keybindings.json; do
-    [ -f "$SCRIPT_DIR/$f" ] && cp "$SCRIPT_DIR/$f" "$HOME/.claude/"
-done
-
-echo "Done! Restart terminal and run: claude"
-```
-
-### 1.5 Final output bundle
-
-After generation, confirm this file list with the user:
+Tell the user exactly what files were created and their sizes, e.g.:
 
 ```
-Your migration package is ready on the Desktop:
+Export complete. 3 files on your Desktop (total 4.2MB):
 
-claude-code-skills-pack.tar.gz  — Skills archive
-claude-npm-packages.txt         — Package list
-install-claude-code.ps1 (or .sh) — Installer
-settings.json                   — Config (if exists)
-keybindings.json                — Key shortcuts (if exists)
+  claude-code-skills-pack.tar.gz  (4.1MB, 47 skills)
+  install-claude-code.ps1         (3KB, Windows installer)
+  settings.json                   (2KB)
+
+Credential files were excluded. npm packages were not included per your choice.
 ```
-
-If config files contain API keys or tokens, **warn the user**: "The credentials.json file contains API keys and has NOT been included. You'll need to re-login on the new machine."
 
 ---
 
-## Phase 2 — Import (New Machine)
+## Phase 3 — Import (Target Machine)
 
-Tell the user:
-
-1. Copy the entire folder (all 5 files) to the new machine
-2. **Windows**: Right-click `install-claude-code.ps1` → "Run with PowerShell"
-3. **macOS**: Open Terminal, `cd ~/Desktop/migration && bash install-claude-code.sh`
-4. If prompted about execution policy on Windows, tell them to run:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File install-claude-code.ps1
-   ```
-5. After completion, restart terminal and type `claude`
+1. Copy ALL files from the export folder to the target machine (same folder together)
+2. **Windows**: Right-click `install-claude-code.ps1` -> "Run with PowerShell"
+3. **macOS/Linux**: `cd <folder> && bash install-claude-code.sh`
+4. If Windows blocks script execution: `powershell -ExecutionPolicy Bypass -File install-claude-code.ps1`
+5. Restart terminal, run `claude`, verify with: `ls ~/.claude/skills/ | wc -l`
 
 ---
 
-## Platform Detection
+## Anti-Patterns (Do NOT Do)
 
-When generating the script, ask the user what OS the **target machine** runs. If they don't know, generate both Windows and macOS/Linux versions.
-
----
-
-## Post-Migration Verification
-
-After import, suggest the user run these checks:
-
-```bash
-claude --version              # Claude Code installed?
-ls ~/.claude/skills/ | wc -l  # Skills count matches?
-/find-skills                  # List skills in Claude Code
-```
+- Do NOT assume a fixed number of skills or package size
+- Do NOT include credentials.json in the export (contains API keys)
+- Do NOT overwrite existing config on the target machine without warning
+- Do NOT generate an installer with steps for things that weren't exported
+- Do NOT assume the user has tar/unzip/rsync — fall back to what the OS provides
